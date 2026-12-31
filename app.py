@@ -85,11 +85,10 @@ team_recent_epa = st.slider("Team Recent Offensive EPA (Last 10 Plays)", -0.2, 0
 def_recent_epa = st.slider("Opponent Recent Defensive EPA (Last 10 Plays)", -0.2, 0.2)
 wp = st.slider("Team Win Probability", 0.0, 1.0)
 team_run_tendency = st.slider("Team Run Play Tendency", 0.0, 1.0)
-team_recent_conversion_success = st.slider("Team Recent Conversion Success Rate (Last 10 Plays)", 0.0, 1.0)
-def_recent_conversion_success = st.slider("Opponent Recent Conversion Prevention Rate (Last 10 Plays)", 0.0, 1.0)
+team_recent_conversion_success = st.slider("Team Recent Conversion Success Rate (Last 10 Attempts)", 0.0, 1.0)
+def_recent_conversion_success = st.slider("Opponent Recent Conversion Prevention Rate (Last 10 Attempts)", 0.0, 1.0)
 temp = st.number_input("Temperature (°F)", value=0)
 wind = st.number_input("Wind (mph)", min_value=0)
-
 
 # Engineer remaining features based on those entered by user
 if side_of_field == "OWN":
@@ -108,8 +107,6 @@ if home_selected:
     is_home = 1
 else:
     is_home = 0
-def_wp = 1 - wp
-wp_diff = wp - def_wp
 kick_distance = yardline + 18
 
 situation_data = pd.DataFrame({
@@ -128,8 +125,6 @@ situation_data = pd.DataFrame({
     "score_diff": [score_diff],
     "is_home": [is_home],
     "wp": [wp],
-    "def_wp": [def_wp],
-    "wp_diff": [wp_diff],
     "team_recent_conversion_success": [team_recent_conversion_success],
     "def_recent_conversion_success": [def_recent_conversion_success],
     "kick_distance": [kick_distance],
@@ -172,8 +167,8 @@ if st.button("Generate Recommendation"):
 
     st.markdown(
         f"""
-        <h3 style="margin-top: -170px; font: sans-serif; font-size: 32px; font-weight: 600; color: White;">
-            Recommendation: {recommendation}
+        <h3 style="margin-top: -170px; font: sans-serif; font-size: 36px; font-weight: 600; color: White;">
+            RECOMMENDATION: {recommendation}
         </h3>
         """,
         unsafe_allow_html=True

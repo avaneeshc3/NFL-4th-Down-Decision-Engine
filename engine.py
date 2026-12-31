@@ -15,10 +15,54 @@ def preprocess_data():
     pbp_df = pbp_df.drop_duplicates()
     pbp_df = pbp_df.dropna(subset=["down", "field_goal_attempt", "punt_attempt", "wp"])
     pbp_df = pbp_df.sort_values(["game_id", "play_id"])
-    # Create a win probability after play column (using win probability at start of the next play) for expected win probability calculation
+    
+    # Feature engineering for features used by multiple models
+    pbp_df["yardline"] = pbp_df["yardline_100"]
+    pbp_df["is_goal_to_go"] = (pbp_df["goal_to_go"] == 1).astype(int)
+    pbp_df["is_red_zone"] = (pbp_df["yardline"] <= 20).astype(int)
+    pbp_df["quarter"] = pbp_df["qtr"].fillna(5)
+    pbp_df["seconds_remaining"] = pbp_df["game_seconds_remaining"].fillna(1800)
+    pbp_df["score_diff"] = pbp_df["score_differential"].fillna(0)
+    pbp_df["is_home"] = (pbp_df["posteam"] == pbp_df["home_team"]).astype(int)
+    pbp_df["wp"] = pbp_df["wp"].fillna(0.5)
+    pbp_df["temp"] = pbp_df["temp"].fillna(70)
+    pbp_df["wind"] = pbp_df["wind"].fillna(0)
+    
+    # Create historical feature columns on full play-by-play data before filtering
+    pbp_df["is_rush"] = pbp_df["rush_attempt"].fillna(0)
+    pbp_df["is_pass"] = pbp_df["pass_attempt"].fillna(0)
+    pbp_df["team_rush_attempts"] = pbp_df.groupby(["season", "posteam"])["is_rush"].transform(lambda s: s.cumsum().shift(1)).fillna(0)
+    pbp_df["team_pass_attempts"] = pbp_df.groupby(["season", "posteam"])["is_pass"].transform(lambda s: s.cumsum().shift(1)).fillna(0)
+    pbp_df["team_total_plays"] = pbp_df["team_rush_attempts"] + pbp_df["team_pass_attempts"]
+    pbp_df["team_play_count"] = pbp_df.groupby(["season", "posteam"]).cumcount()
+    pbp_df["def_play_count"] = pbp_df.groupby(["season", "defteam"]).cumcount()
+    pbp_df["epa_value"] = pbp_df["epa"].fillna(0)
+    pbp_df["team_epa"] = pbp_df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / pbp_df["team_play_count"].replace(0, 1)
+    pbp_df["def_epa"] = pbp_df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / pbp_df["def_play_count"].replace(0, 1)
+    pbp_df["epa_diff"] = pbp_df["team_epa"] - pbp_df["def_epa"]
+    pbp_df["team_recent_epa"] = pbp_df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
+    pbp_df["def_recent_epa"] = pbp_df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
+    
+    wp_features = [
+        "yardline",
+        "quarter",
+        "seconds_remaining",
+        "score_diff",
+        "is_home",
+        "is_goal_to_go",
+        "is_red_zone",
+        "team_recent_epa",
+        "def_recent_epa",
+        "epa_diff",
+    ]
+
+    # Get the resulting game state after the play (using state at start of next play) to base WP predictions on
+    for feature in wp_features:
+        pbp_df[f"next_{feature}"] = pbp_df.groupby("game_id")[feature].shift(-1)
+    # Create a win probability after play column (using WP at start of the next play) for WP prediction
     pbp_df["wp_after"] = pbp_df.groupby("game_id")["wp"].shift(-1)
 
-    # Filter to respective play type attempts for each 4th down play option - go for it, kick field goal, or punt
+    # Filter plays to respective play type attempts for each 4th down play option - go for it, kick field goal, or punt - for model training
     conversion_df = pbp_df[(pbp_df["down"] == 4) & (pbp_df["field_goal_attempt"] != 1) & (pbp_df["punt_attempt"] != 1)]
     field_goal_df = pbp_df[(pbp_df["down"] == 4) & (pbp_df["field_goal_attempt"] == 1)]
     punt_df = pbp_df[(pbp_df["down"] == 4) & (pbp_df["punt_attempt"] == 1)]
@@ -50,59 +94,32 @@ def build_conversion_success_model(conversion_df):
 
     # Feature engineering
     model_df["yards_to_go"] = model_df["ydstogo"]
-    model_df["yardline"] = model_df["yardline_100"]
-
-    model_df["is_rush"] = model_df["rush_attempt"].fillna(0)
-    model_df["is_pass"] = model_df["pass_attempt"].fillna(0)
-    model_df["team_rush_attempts"] = model_df.groupby(["season", "posteam"])["is_rush"].transform(lambda s: s.cumsum().shift(1)).fillna(0)
-    model_df["team_pass_attempts"] = model_df.groupby(["season", "posteam"])["is_pass"].transform(lambda s: s.cumsum().shift(1)).fillna(0)
-    model_df["team_total_plays"] = model_df["team_rush_attempts"] + model_df["team_pass_attempts"]
+    model_df["is_short_yardage"] = (model_df["yards_to_go"] <= 2).astype(int)
+    
     model_df["team_run_tendency"] = (model_df["team_rush_attempts"] / model_df["team_total_plays"].replace(0, np.nan)).fillna(0.5)
     model_df["team_pass_tendency"] = 1 - model_df["team_run_tendency"]
 
-    model_df["epa_value"] = model_df["epa"].fillna(0)
-    model_df["team_play_count"] = model_df.groupby(["season", "posteam"]).cumcount()
-    model_df["def_play_count"] = model_df.groupby(["season", "defteam"]).cumcount()
-    model_df["team_epa"] = model_df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / model_df["team_play_count"].replace(0, 1)
-    model_df["def_epa"] = model_df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / model_df["def_play_count"].replace(0, 1)
-    model_df["epa_diff"] = model_df["team_epa"] - model_df["def_epa"]
-    model_df["team_recent_epa"] = model_df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
-    model_df["def_recent_epa"] = model_df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
-
-    model_df["is_goal_to_go"] = (model_df["goal_to_go"] == 1).astype(int)
-    model_df["is_red_zone"] = (model_df["yardline"] <= 20).astype(int)
-    model_df["is_short_yardage"] = (model_df["yards_to_go"] <= 2).astype(int)
-    model_df["quarter"] = model_df["qtr"].fillna(5)
-    model_df["seconds_remaining"] = model_df["game_seconds_remaining"].fillna(1800)
-    model_df["score_diff"] = model_df["score_differential"].fillna(0)
-    model_df["is_home"] = (model_df["posteam"] == model_df["home_team"]).astype(int)
-    model_df["wp"] = model_df["wp"].fillna(0.5)
-    model_df["def_wp"] = model_df["def_wp"].fillna(0.5)
-    model_df["wp_diff"] = model_df["wp"] - model_df["def_wp"]
-    model_df["wp_after"] = model_df["wp_after"].fillna(model_df["wp"])
-
+    # Define success column
     model_df["success"] = ((model_df["yards_gained"].fillna(0) >= model_df["yards_to_go"]) | (model_df["touchdown"].fillna(0) == 1)).astype(int)
     model_df["team_recent_conversion_success"] = model_df.groupby(["season", "posteam"])["success"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
     model_df["def_recent_conversion_success"] = model_df.groupby(["season", "defteam"])["success"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
 
     features = [
         "yards_to_go",
+        "is_goal_to_go",
+        "is_red_zone",
+        "is_short_yardage",
         "yardline",
         "team_run_tendency",
         "team_pass_tendency",
         "epa_diff",
         "team_recent_epa",
         "def_recent_epa",
-        "is_goal_to_go",
-        "is_red_zone",
-        "is_short_yardage",
         "quarter",
         "seconds_remaining",
         "score_diff",
         "is_home",
         "wp",
-        "def_wp",
-        "wp_diff",
         "team_recent_conversion_success",
         "def_recent_conversion_success"
     ]
@@ -134,16 +151,8 @@ def build_field_goal_success_model(field_goal_df):
     """
     model_df = field_goal_df.copy()
     model_df = model_df.dropna(subset=["kick_distance", "field_goal_result"])
-
-    # Feature engineering
-    model_df["quarter"] = model_df["qtr"].fillna(5)
-    model_df["seconds_remaining"] = model_df["game_seconds_remaining"].fillna(1800)
-    model_df["score_diff"] = model_df["score_differential"].fillna(0)
-    model_df["is_home"] = (model_df["posteam"] == model_df["home_team"]).astype(int)
-    model_df["wp"] = model_df["wp"].fillna(0.5)
-    model_df["temp"] = model_df["temp"].fillna(70)
-    model_df["wind"] = model_df["wind"].fillna(0)
-
+    
+    # Define success column
     model_df["success"] = (model_df["field_goal_result"] == "made").astype(int)
 
     features = [
@@ -194,18 +203,8 @@ def build_punt_success_model(punt_df):
     )
     # Filter out blocked punts
     model_df = model_df[model_df["punt_blocked"].fillna(0) == 0]
-
-    # Feature engineering
-    model_df["yardline"] = model_df["yardline_100"]
-    model_df["kick_distance"] = model_df["kick_distance"]
-    model_df["quarter"] = model_df["qtr"].fillna(5)
-    model_df["seconds_remaining"] = model_df["game_seconds_remaining"].fillna(1800)
-    model_df["score_diff"] = model_df["score_differential"].fillna(0)
-    model_df["is_home"] = (model_df["posteam"] == model_df["home_team"]).astype(int)
-    model_df["wp"] = model_df["wp"].fillna(0.5)
-    model_df["temp"] = model_df["temp"].fillna(70)
-    model_df["wind"] = model_df["wind"].fillna(0)
-
+    
+    # Define success column
     model_df["success"] = (model_df["yardline"] - model_df["kick_distance"] + model_df["return_yards"] <= 25).astype(int)
 
     features = [
@@ -246,25 +245,6 @@ def predict_success_prob(model, current_state, features):
     return model.predict_proba(feature_df)[:, 1][0]
 
 
-def create_wp_features(df):
-    df["yardline"] = df["yardline_100"]
-    df["quarter"] = df["qtr"].fillna(5)
-    df["seconds_remaining"] = df["game_seconds_remaining"].fillna(1800)
-    df["score_diff"] = df["score_differential"].fillna(0)
-    df["is_home"] = (df["posteam"] == df["home_team"]).astype(int)
-    df["is_goal_to_go"] = (df["goal_to_go"] == 1).astype(int)
-    df["is_red_zone"] = (df["yardline"] <= 20).astype(int)
-    df["epa_value"] = df["epa"].fillna(0)
-    df["team_play_count"] = df.groupby(["season", "posteam"]).cumcount()
-    df["def_play_count"] = df.groupby(["season", "defteam"]).cumcount()
-    df["team_epa"] = (df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / df["team_play_count"].replace(0, 1))
-    df["def_epa"] = (df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / df["def_play_count"].replace(0, 1))
-    df["epa_diff"] = df["team_epa"] - df["def_epa"]
-    df["team_recent_epa"] = df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
-    df["def_recent_epa"] = df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
-    return df
-
-
 def build_wp_models(df, model_name):
     """
     Creates models that predict the post-play win probabilities for both attempt outcomes (success/failure).
@@ -282,19 +262,15 @@ def build_wp_models(df, model_name):
         "epa_diff"
     ]
 
-    df = df.sort_values(["game_id", "play_id"]).copy()
-    # Create a win probability after play column (using win probability at start of the next play) for expected win probability calculation
-    df["wp_after"] = df.groupby("game_id")["wp"].shift(-1)
-    df = create_wp_features(df)
-    df = df.dropna(subset=features + ["wp_after"])
-    # Get the resulting game state after the play (using state at start of next play) to base win probability prediction on
-    df[features] = df.groupby("game_id")[features].shift(-1)
+    next_features = [f"next_{feature}" for feature in features]
+    df = df.dropna(subset=next_features + ["wp_after"])
 
     # Build separate models for if the attempt succeeds or fails
     models = {}
     for outcome_value, outcome_name in [(1, "success"), (0, "failure")]:
         matches = df[df["success"] == outcome_value]
-        feature_df = matches[features].fillna(0)
+        feature_df = matches[next_features].copy()
+        feature_df.columns = features
         y = matches["wp_after"]
 
         X_train, X_test, y_train, y_test = train_test_split(feature_df, y, test_size=0.25, random_state=42)
@@ -475,7 +451,7 @@ def calculate_expected_wp(success_prob, success_wp, failure_wp):
 
 def main():
     """
-    Receives the success probability/win probability models and features for each play option, pickling them for prediction on user-entered game situations.
+    Receives the success probability/win probability models and features for each play option, pickling them for prediction on user-defined game situations.
     """
     conversion_df, field_goal_df, punt_df = preprocess_data()
 
