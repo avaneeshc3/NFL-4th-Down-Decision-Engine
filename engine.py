@@ -54,8 +54,8 @@ def build_conversion_success_model(conversion_df):
 
     model_df["is_rush"] = model_df["rush_attempt"].fillna(0)
     model_df["is_pass"] = model_df["pass_attempt"].fillna(0)
-    model_df["team_rush_attempts"] = model_df.groupby(["season", "posteam"])["is_rush"].cumsum().shift(1).fillna(0)
-    model_df["team_pass_attempts"] = model_df.groupby(["season", "posteam"])["is_pass"].cumsum().shift(1).fillna(0)
+    model_df["team_rush_attempts"] = model_df.groupby(["season", "posteam"])["is_rush"].transform(lambda s: s.cumsum().shift(1)).fillna(0)
+    model_df["team_pass_attempts"] = model_df.groupby(["season", "posteam"])["is_pass"].transform(lambda s: s.cumsum().shift(1)).fillna(0)
     model_df["team_total_plays"] = model_df["team_rush_attempts"] + model_df["team_pass_attempts"]
     model_df["team_run_tendency"] = (model_df["team_rush_attempts"] / model_df["team_total_plays"].replace(0, np.nan)).fillna(0.5)
     model_df["team_pass_tendency"] = 1 - model_df["team_run_tendency"]
@@ -63,8 +63,8 @@ def build_conversion_success_model(conversion_df):
     model_df["epa_value"] = model_df["epa"].fillna(0)
     model_df["team_play_count"] = model_df.groupby(["season", "posteam"]).cumcount()
     model_df["def_play_count"] = model_df.groupby(["season", "defteam"]).cumcount()
-    model_df["team_epa"] = model_df.groupby(["season", "posteam"])["epa_value"].cumsum().shift(1).fillna(0) / model_df["team_play_count"].replace(0, 1)
-    model_df["def_epa"] = model_df.groupby(["season", "defteam"])["epa_value"].cumsum().shift(1).fillna(0) / model_df["def_play_count"].replace(0, 1)
+    model_df["team_epa"] = model_df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / model_df["team_play_count"].replace(0, 1)
+    model_df["def_epa"] = model_df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / model_df["def_play_count"].replace(0, 1)
     model_df["epa_diff"] = model_df["team_epa"] - model_df["def_epa"]
     model_df["team_recent_epa"] = model_df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
     model_df["def_recent_epa"] = model_df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
@@ -257,8 +257,8 @@ def create_wp_features(df):
     df["epa_value"] = df["epa"].fillna(0)
     df["team_play_count"] = df.groupby(["season", "posteam"]).cumcount()
     df["def_play_count"] = df.groupby(["season", "defteam"]).cumcount()
-    df["team_epa"] = (df.groupby(["season", "posteam"])["epa_value"].cumsum().shift(1).fillna(0) / df["team_play_count"].replace(0, 1))
-    df["def_epa"] = (df.groupby(["season", "defteam"])["epa_value"].cumsum().shift(1).fillna(0) / df["def_play_count"].replace(0, 1))
+    df["team_epa"] = (df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / df["team_play_count"].replace(0, 1))
+    df["def_epa"] = (df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.cumsum().shift(1)).fillna(0) / df["def_play_count"].replace(0, 1))
     df["epa_diff"] = df["team_epa"] - df["def_epa"]
     df["team_recent_epa"] = df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
     df["def_recent_epa"] = df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
@@ -347,22 +347,15 @@ def predict_wp_after_play(model, current_state):
 
 def swap_possession(state):
     """
-    Updates the game state to reflect possession by the opposing team after certain play attempts and outcomes.
+    Updates the game state to reflect possession by the opposing team after certain play attempts/outcomes.
     """
     state = state.copy()
-    score_diff = state.iloc[0]["score_diff"]
-    is_home = state.iloc[0]["is_home"]
-    team_recent_epa = state.iloc[0]["team_recent_epa"]
-    def_recent_epa = state.iloc[0]["def_recent_epa"]
-    epa_diff = state.iloc[0]["epa_diff"]
-    yardline = state.iloc[0]["yardline"]
-    yards_to_go = state.iloc[0]["yards_to_go"]
+    yardline = state.loc[0, "yardline"]
+    yards_to_go = yardline if yardline <= 10 else 10
+    state.loc[0, "yards_to_go"] = yards_to_go
 
-    state.loc[0, "score_diff"] = -score_diff
-    state.loc[0, "is_home"] = 1 - is_home
-    state.loc[0, "team_recent_epa"] = def_recent_epa
-    state.loc[0, "def_recent_epa"] = team_recent_epa
-    state.loc[0, "epa_diff"] = -epa_diff
+    state.loc[0, "score_diff"] *= -1
+    state.loc[0, "is_home"] = 1 - state.loc[0, "is_home"]
     state.loc[0, "is_goal_to_go"] = (yardline - yards_to_go == 0).astype(int)
     state.loc[0, "is_red_zone"] = (yardline <= 20).astype(int)
     return state
@@ -370,47 +363,57 @@ def swap_possession(state):
 
 def simulate_post_conversion_state(current_state, success):
     """
-    Simulates the post-play game state following a successful or failed conversion attempt for win probability prediction.
+    Simulates the post-play game state following a conversion attempt for win probability prediction.
     """
     state = current_state.copy()
-    state.loc[0, "seconds_remaining"] = max(state.iloc[0]["seconds_remaining"] - 6, 0)
-    possession_swapped = False
-
+    yards_to_go = state.loc[0, "yards_to_go"]
+    # Likely a run play
+    if yards_to_go <= 1:
+        time_taken = 4
+    # Likely a pass play
+    else:
+        time_taken = 6
+    state.loc[0, "seconds_remaining"] = max(state.loc[0, "seconds_remaining"] - time_taken, 0)
+    
+    possession_swapped = True
     if success:
         # If a successful conversion would mean a touchdown
-        if state.iloc[0]["is_goal_to_go"] == 1:
-            state.loc[0, "score_diff"] = state.iloc[0]["score_diff"] + 7
-            state.loc[0, "yardline"] = 75
+        if state.loc[0, "is_goal_to_go"] == 1:
+            state.loc[0, "score_diff"] += 7
+            state.loc[0, "yardline"] = random.randint(70, 77)
             state = swap_possession(state)
-            possession_swapped = True
         else:
-            current_yardline = state.iloc[0]["yardline"]
-            yards_to_go = state.iloc[0]["yards_to_go"]
-            new_yardline = current_yardline - yards_to_go
+            new_yardline = state.loc[0, "yardline"] - yards_to_go
             state.loc[0, "yardline"] = new_yardline
-            state.loc[0, "is_goal_to_go"] = (new_yardline - yards_to_go == 0).astype(int)
+            state.loc[0, "yards_to_go"] = new_yardline if new_yardline <= 10 else 10
+            state.loc[0, "is_goal_to_go"] = (new_yardline - state.loc[0, "yards_to_go"] == 0).astype(int)
             state.loc[0, "is_red_zone"] = (new_yardline <= 20).astype(int)
+            possession_swapped = False
     else:
-        current_yardline = state.iloc[0]["yardline"]
-        state.loc[0, "yardline"] = 100 - current_yardline
+        state.loc[0, "yardline"] = 100 - state.loc[0, "yardline"]
         state = swap_possession(state)
-        possession_swapped = True
 
     return state, possession_swapped
 
 
 def simulate_post_field_goal_state(current_state, success):
     """
-    Simulates the post-play game state following a field goal make or miss for win probability prediction.
+    Simulates the post-play game state following a field goal attempt for win probability prediction.
     """
     state = current_state.copy()
-    state.loc[0, "seconds_remaining"] = max(state.iloc[0]["seconds_remaining"] - 5, 0)
-    if success:
-        state.loc[0, "score_diff"] = state.iloc[0]["score_diff"] + 3
-        state.loc[0, "yardline"] = 75
+    if state.loc[0, "yardline"] <= 17:
+        time_taken = 3
+    elif state.loc[0, "yardline"] <= 34:
+        time_taken = 4
     else:
-        current_yardline = state.iloc[0]["yardline"]
-        state.loc[0, "yardline"] = 100 - (current_yardline + 7)
+        time_taken = 5
+    state.loc[0, "seconds_remaining"] = max(state.loc[0, "seconds_remaining"] - time_taken, 0)
+
+    if success:
+        state.loc[0, "score_diff"] += 3
+        state.loc[0, "yardline"] = random.randint(70, 77)
+    else:
+        state.loc[0, "yardline"] = 100 - (state.loc[0, "yardline"] + 8)
 
     state = swap_possession(state)
     return state, True
@@ -418,15 +421,15 @@ def simulate_post_field_goal_state(current_state, success):
 
 def simulate_post_punt_state(current_state, success):
     """
-    Simulates the post-play game state following a "successful" or "failed" punt for win probability prediction.
+    Simulates the post-play game state following a punt for win probability prediction.
     """
     state = current_state.copy()
-    state.loc[0, "seconds_remaining"] = max(state.iloc[0]["seconds_remaining"] - 6, 0)
+    state.loc[0, "seconds_remaining"] = max(state.loc[0, "seconds_remaining"] - random.randint(6, 10), 0)
 
     if success:
-        state.loc[0, "yardline"] = random.randint(75, 90)
+        state.loc[0, "yardline"] = random.randint(75, 85)
     else:
-        state.loc[0, "yardline"] = random.randint(60, 70)
+        state.loc[0, "yardline"] = random.randint(60, 74)
 
     state = swap_possession(state)
     return state, True
@@ -442,7 +445,7 @@ def predict_wp_outcomes(current_state, wp_models, simulator):
     success_wp = predict_wp_after_play(wp_models["success"], success_state)
     failure_wp = predict_wp_after_play(wp_models["failure"], failure_state)
 
-    # If possession was swapped in the simulated states, get the WP for the team that made the 4th down decision (model will predict WP for the opposing team)
+    # If possession was swapped in the simulated states, get the WP for the team that made the 4th down decision (model will predict WP for the team with possession - opposing team)
     if success_possession_swapped:
         success_wp = 1 - success_wp
     if failure_possession_swapped:
