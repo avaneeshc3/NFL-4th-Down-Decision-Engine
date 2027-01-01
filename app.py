@@ -13,55 +13,42 @@ import streamviz
 
 # Load all the success probability/win probability models for prediction
 @st.cache_resource
-def load_conversion_success_model():
-    with open("conversion_success_model.pkl", "rb") as f:
+def load_conversion_model():
+    with open("conversion_model.pkl", "rb") as f:
         return pickle.load(f)
 
 
 @st.cache_resource
-def load_conversion_wp_models():
-    with open("conversion_wp_models.pkl", "rb") as f:
+def load_field_goal_model():
+    with open("field_goal_model.pkl", "rb") as f:
         return pickle.load(f)
 
 
 @st.cache_resource
-def load_field_goal_success_model():
-    with open("field_goal_success_model.pkl", "rb") as f:
+def load_punt_model():
+    with open("punt_model.pkl", "rb") as f:
         return pickle.load(f)
 
 
 @st.cache_resource
-def load_field_goal_wp_models():
-    with open("field_goal_wp_models.pkl", "rb") as f:
+def load_wp_model():
+    with open("wp_model.pkl", "rb") as f:
         return pickle.load(f)
 
 
-@st.cache_resource
-def load_punt_success_model():
-    with open("punt_success_model.pkl", "rb") as f:
-        return pickle.load(f)
-
-
-@st.cache_resource
-def load_punt_wp_models():
-    with open("punt_wp_models.pkl", "rb") as f:
-        return pickle.load(f)
-
-
-conversion_artifact = load_conversion_success_model()
-conversion_success_model = conversion_artifact["model"]
+conversion_artifact = load_conversion_model()
+conversion_model = conversion_artifact["model"]
 conversion_features = conversion_artifact["features"]
-conversion_wp_models = load_conversion_wp_models()
 
-field_goal_artifact = load_field_goal_success_model()
-field_goal_success_model = field_goal_artifact["model"]
+field_goal_artifact = load_field_goal_model()
+field_goal_model = field_goal_artifact["model"]
 field_goal_features = field_goal_artifact["features"]
-field_goal_wp_models = load_field_goal_wp_models()
 
-punt_artifact = load_punt_success_model()
-punt_success_model = punt_artifact["model"]
+punt_artifact = load_punt_model()
+punt_model = punt_artifact["model"]
 punt_features = punt_artifact["features"]
-punt_wp_models = load_punt_wp_models()
+
+wp_model = load_wp_model()
 
 st.set_page_config(page_title="NFL 4th Down Decision Engine", layout="wide")
 st.title("NFL 4th Down Decision Engine")
@@ -86,7 +73,7 @@ def_recent_epa = st.slider("Opponent Recent Defensive EPA (Last 10 Plays)", -0.2
 wp = st.slider("Team Win Probability", 0.0, 1.0)
 team_run_tendency = st.slider("Team Run Play Tendency", 0.0, 1.0)
 team_recent_conversion_success = st.slider("Team Recent Conversion Success Rate (Last 10 Attempts)", 0.0, 1.0)
-def_recent_conversion_success = st.slider("Opponent Recent Conversion Prevention Rate (Last 10 Attempts)", 0.0, 1.0)
+def_recent_conversion_allowed = st.slider("Opponent Recent Conversion Allow Rate (Last 10 Attempts)", 0.0, 1.0)
 temp = st.number_input("Temperature (°F)", value=0)
 wind = st.number_input("Wind (mph)", min_value=0)
 
@@ -126,23 +113,23 @@ situation_data = pd.DataFrame({
     "is_home": [is_home],
     "wp": [wp],
     "team_recent_conversion_success": [team_recent_conversion_success],
-    "def_recent_conversion_success": [def_recent_conversion_success],
+    "def_recent_conversion_allowed": [def_recent_conversion_allowed],
     "kick_distance": [kick_distance],
     "temp": [temp],
     "wind": [wind]
 })
 
 # Predict success probabilities/win probabilities and overall expected win probabilities for each play option
-conversion_success_prob = predict_success_prob(conversion_success_model, situation_data, conversion_features)
-conversion_success_wp, conversion_failure_wp = predict_conversion_wp_outcomes(situation_data, conversion_wp_models)
+conversion_success_prob = predict_success_prob(conversion_model, situation_data, conversion_features)
+conversion_success_wp, conversion_failure_wp = predict_conversion_wp_outcomes(situation_data, wp_model)
 conversion_expected_wp = calculate_expected_wp(conversion_success_prob, conversion_success_wp, conversion_failure_wp)
 
-field_goal_success_prob = predict_success_prob(field_goal_success_model, situation_data, field_goal_features)
-field_goal_success_wp, field_goal_failure_wp = predict_field_goal_wp_outcomes(situation_data, field_goal_wp_models)
+field_goal_success_prob = predict_success_prob(field_goal_model, situation_data, field_goal_features)
+field_goal_success_wp, field_goal_failure_wp = predict_field_goal_wp_outcomes(situation_data, wp_model)
 field_goal_expected_wp = calculate_expected_wp(field_goal_success_prob, field_goal_success_wp, field_goal_failure_wp)
 
-punt_success_prob = predict_success_prob(punt_success_model, situation_data, punt_features)
-punt_success_wp, punt_failure_wp = predict_punt_wp_outcomes(situation_data, punt_wp_models)
+punt_success_prob = predict_success_prob(punt_model, situation_data, punt_features)
+punt_success_wp, punt_failure_wp = predict_punt_wp_outcomes(situation_data, wp_model)
 punt_expected_wp = calculate_expected_wp(punt_success_prob, punt_success_wp, punt_failure_wp)
 
 # Display expected win probability visuals on user button click

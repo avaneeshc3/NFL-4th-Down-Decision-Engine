@@ -42,35 +42,16 @@ def preprocess_data():
     pbp_df["epa_diff"] = pbp_df["team_epa"] - pbp_df["def_epa"]
     pbp_df["team_recent_epa"] = pbp_df.groupby(["season", "posteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
     pbp_df["def_recent_epa"] = pbp_df.groupby(["season", "defteam"])["epa_value"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
-    
-    wp_features = [
-        "yardline",
-        "quarter",
-        "seconds_remaining",
-        "score_diff",
-        "is_home",
-        "is_goal_to_go",
-        "is_red_zone",
-        "team_recent_epa",
-        "def_recent_epa",
-        "epa_diff",
-    ]
-
-    # Get the resulting game state after the play (using state at start of next play) to base WP predictions on
-    for feature in wp_features:
-        pbp_df[f"next_{feature}"] = pbp_df.groupby("game_id")[feature].shift(-1)
-    # Create a win probability after play column (using WP at start of the next play) for WP prediction
-    pbp_df["wp_after"] = pbp_df.groupby("game_id")["wp"].shift(-1)
 
     # Filter plays to respective play type attempts for each 4th down play option - go for it, kick field goal, or punt - for model training
     conversion_df = pbp_df[(pbp_df["down"] == 4) & (pbp_df["field_goal_attempt"] != 1) & (pbp_df["punt_attempt"] != 1)]
     field_goal_df = pbp_df[(pbp_df["down"] == 4) & (pbp_df["field_goal_attempt"] == 1)]
     punt_df = pbp_df[(pbp_df["down"] == 4) & (pbp_df["punt_attempt"] == 1)]
 
-    return conversion_df, field_goal_df, punt_df
+    return conversion_df, field_goal_df, punt_df, pbp_df
 
 
-def build_conversion_success_model(conversion_df):
+def build_conversion_model(conversion_df):
     """
     Creates a model that predicts the probability of successfully converting to a 1st down in the situation.
     """
@@ -102,7 +83,7 @@ def build_conversion_success_model(conversion_df):
     # Define success column
     model_df["success"] = ((model_df["yards_gained"].fillna(0) >= model_df["yards_to_go"]) | (model_df["touchdown"].fillna(0) == 1)).astype(int)
     model_df["team_recent_conversion_success"] = model_df.groupby(["season", "posteam"])["success"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
-    model_df["def_recent_conversion_success"] = model_df.groupby(["season", "defteam"])["success"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
+    model_df["def_recent_conversion_allowed"] = model_df.groupby(["season", "defteam"])["success"].transform(lambda s: s.shift(1).rolling(10, min_periods=1).mean())
 
     features = [
         "yards_to_go",
@@ -121,7 +102,7 @@ def build_conversion_success_model(conversion_df):
         "is_home",
         "wp",
         "team_recent_conversion_success",
-        "def_recent_conversion_success"
+        "def_recent_conversion_allowed"
     ]
 
     feature_df = model_df[features].fillna(0)
@@ -142,10 +123,10 @@ def build_conversion_success_model(conversion_df):
 
     print("Conversion success model ROC-AUC score:", roc_auc_score(y_test, y_prob))
 
-    return model, features, model_df
+    return model, features
 
 
-def build_field_goal_success_model(field_goal_df):
+def build_field_goal_model(field_goal_df):
     """
     Creates a model that predicts the probability of making a field goal in the situation.
     """
@@ -177,10 +158,10 @@ def build_field_goal_success_model(field_goal_df):
 
     print("Field goal success model ROC-AUC score:", roc_auc_score(y_test, y_prob))
 
-    return model, features, model_df
+    return model, features
 
 
-def build_punt_success_model(punt_df):
+def build_punt_model(punt_df):
     """
     Creates a model that predicts the probability of making a "successful" punt (opponent starts within their 25-yard line) in the situation.
     """
@@ -237,7 +218,7 @@ def build_punt_success_model(punt_df):
 
     print("Punt success model ROC-AUC score:", roc_auc_score(y_test, y_prob))
 
-    return model, features, model_df
+    return model, features
 
 
 def predict_success_prob(model, current_state, features):
@@ -245,10 +226,12 @@ def predict_success_prob(model, current_state, features):
     return model.predict_proba(feature_df)[:, 1][0]
 
 
-def build_wp_models(df, model_name):
+def build_wp_model(pbp_df):
     """
     Creates models that predict the post-play win probabilities for both attempt outcomes (success/failure).
     """
+    model_df = pbp_df.copy()
+
     features = [
         "yardline",
         "quarter",
@@ -257,52 +240,32 @@ def build_wp_models(df, model_name):
         "is_home",
         "is_goal_to_go",
         "is_red_zone",
+        "epa_diff",
         "team_recent_epa",
         "def_recent_epa",
-        "epa_diff"
     ]
+    
+    model_df = model_df.dropna(subset=features + ["wp"])
+    feature_df = model_df[features].fillna(0)
+    y = model_df["wp"]
 
-    next_features = [f"next_{feature}" for feature in features]
-    df = df.dropna(subset=next_features + ["wp_after"])
+    X_train, X_test, y_train, y_test = train_test_split(feature_df, y, test_size=0.25, random_state=42)
+    model = RandomForestRegressor(
+        n_estimators=200,
+        max_depth=12,
+        min_samples_leaf=10,
+        random_state=42,
+        n_jobs=-1,
+    )
 
-    # Build separate models for if the attempt succeeds or fails
-    models = {}
-    for outcome_value, outcome_name in [(1, "success"), (0, "failure")]:
-        matches = df[df["success"] == outcome_value]
-        feature_df = matches[next_features].copy()
-        feature_df.columns = features
-        y = matches["wp_after"]
+    model.fit(X_train, y_train)
 
-        X_train, X_test, y_train, y_test = train_test_split(feature_df, y, test_size=0.25, random_state=42)
-        model = RandomForestRegressor(
-            n_estimators=200,
-            max_depth=12,
-            min_samples_leaf=10,
-            random_state=42,
-            n_jobs=-1,
-        )
+    print("WP model R^2:", model.score(X_test, y_test))
 
-        model.fit(X_train, y_train)
-        models[outcome_name] = model
-
-        print(f"{model_name} WP {outcome_name} model R^2:", model.score(X_test, y_test))
-
-    return models
+    return model
 
 
-def build_conversion_wp_models(conversion_df):
-    return build_wp_models(conversion_df, "Conversion")
-
-
-def build_field_goal_wp_models(field_goal_df):
-    return build_wp_models(field_goal_df, "Field goal")
-
-
-def build_punt_wp_models(punt_df):
-    return build_wp_models(punt_df, "Punt")
-
-
-def predict_wp_after_play(model, current_state):
+def predict_wp(model, current_state):
     features = [
         "yardline",
         "quarter",
@@ -311,14 +274,14 @@ def predict_wp_after_play(model, current_state):
         "is_home",
         "is_goal_to_go",
         "is_red_zone",
+        "epa_diff",
         "team_recent_epa",
         "def_recent_epa",
-        "epa_diff"
     ]
 
     feature_df = current_state[features].copy()
-    wp_after = model.predict(feature_df)[0]
-    return np.clip(wp_after, 0, 1)
+    wp = model.predict(feature_df)[0]
+    return np.clip(wp, 0, 1)
 
 
 def swap_possession(state):
@@ -411,15 +374,15 @@ def simulate_post_punt_state(current_state, success):
     return state, True
 
 
-def predict_wp_outcomes(current_state, wp_models, simulator):
+def predict_wp_outcomes(current_state, wp_model, simulator):
     """
     Returns the predicted post-play win probabilities for both attempt outcomes (success/failure) for expected win probability calculation.
     """
     success_state, success_possession_swapped = simulator(current_state, True)
     failure_state, failure_possession_swapped = simulator(current_state, False)
 
-    success_wp = predict_wp_after_play(wp_models["success"], success_state)
-    failure_wp = predict_wp_after_play(wp_models["failure"], failure_state)
+    success_wp = predict_wp(wp_model, success_state)
+    failure_wp = predict_wp(wp_model, failure_state)
 
     # If possession was swapped in the simulated states, get the WP for the team that made the 4th down decision (model will predict WP for the team with possession - opposing team)
     if success_possession_swapped:
@@ -430,16 +393,16 @@ def predict_wp_outcomes(current_state, wp_models, simulator):
     return success_wp, failure_wp
 
 
-def predict_conversion_wp_outcomes(current_state, conversion_wp_models):
-    return predict_wp_outcomes(current_state, conversion_wp_models, simulate_post_conversion_state)
+def predict_conversion_wp_outcomes(current_state, wp_model):
+    return predict_wp_outcomes(current_state, wp_model, simulate_post_conversion_state)
 
 
-def predict_field_goal_wp_outcomes(current_state, field_goal_wp_models):
-    return predict_wp_outcomes(current_state, field_goal_wp_models, simulate_post_field_goal_state)
+def predict_field_goal_wp_outcomes(current_state, wp_model):
+    return predict_wp_outcomes(current_state, wp_model, simulate_post_field_goal_state)
 
 
-def predict_punt_wp_outcomes(current_state, punt_wp_models):
-    return predict_wp_outcomes(current_state, punt_wp_models, simulate_post_punt_state)
+def predict_punt_wp_outcomes(current_state, wp_model):
+    return predict_wp_outcomes(current_state, wp_model, simulate_post_punt_state)
 
 
 def calculate_expected_wp(success_prob, success_wp, failure_wp):
@@ -451,42 +414,34 @@ def calculate_expected_wp(success_prob, success_wp, failure_wp):
 
 def main():
     """
-    Receives the success probability/win probability models and features for each play option, pickling them for prediction on user-defined game situations.
+    Receives the success probability models/features for each play option and the win probability model, pickling them for prediction on user-defined game situations.
     """
-    conversion_df, field_goal_df, punt_df = preprocess_data()
+    conversion_df, field_goal_df, punt_df, pbp_df = preprocess_data()
 
-    conversion_success_model, conversion_success_features, conversion_model_df = build_conversion_success_model(conversion_df)
-    with open("conversion_success_model.pkl", "wb") as f:
+    conversion_model, conversion_features = build_conversion_model(conversion_df)
+    with open("conversion_model.pkl", "wb") as f:
         pickle.dump({
-                "model": conversion_success_model,
-                "features": conversion_success_features
+                "model": conversion_model,
+                "features": conversion_features
         }, f)
 
-    conversion_wp_models = build_conversion_wp_models(conversion_model_df)
-    with open("conversion_wp_models.pkl", "wb") as f:
-        pickle.dump(conversion_wp_models, f)
-
-    field_goal_success_model, field_goal_success_features, field_goal_model_df = build_field_goal_success_model(field_goal_df)
-    with open("field_goal_success_model.pkl", "wb") as f:
+    field_goal_model, field_goal_features = build_field_goal_model(field_goal_df)
+    with open("field_goal_model.pkl", "wb") as f:
         pickle.dump({
-                "model": field_goal_success_model,
-                "features": field_goal_success_features
+                "model": field_goal_model,
+                "features": field_goal_features
+        }, f)
+    
+    punt_model, punt_features = build_punt_model(punt_df)
+    with open("punt_model.pkl", "wb") as f:
+        pickle.dump({
+                "model": punt_model,
+                "features": punt_features
         }, f)
 
-    field_goal_wp_models = build_field_goal_wp_models(field_goal_model_df)
-    with open("field_goal_wp_models.pkl", "wb") as f:
-        pickle.dump(field_goal_wp_models, f)
-
-    punt_success_model, punt_success_features, punt_model_df = build_punt_success_model(punt_df)
-    with open("punt_success_model.pkl", "wb") as f:
-        pickle.dump({
-                "model": punt_success_model,
-                "features": punt_success_features
-        }, f)
-
-    punt_wp_models = build_punt_wp_models(punt_model_df)
-    with open("punt_wp_models.pkl", "wb") as f:
-        pickle.dump(punt_wp_models, f)
+    wp_model = build_wp_model(pbp_df)
+    with open("wp_model.pkl", "wb") as f:
+        pickle.dump(wp_model, f)
 
 
 if __name__ == "__main__":
